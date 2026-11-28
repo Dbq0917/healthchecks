@@ -139,7 +139,13 @@ class Command(BaseCommand):
             return False
 
         old_status = check.status
-        q = Check.objects.filter(id=check.id, status=old_status)
+        # Include alert_after in the condition. A ping may update last_ping and
+        # alert_after after we read the check, but before we update it. In that
+        # case our calculated status is stale, so leave the check alone and
+        # recalculate on the next iteration.
+        q = Check.objects.filter(
+            id=check.id, status=old_status, alert_after=check.alert_after
+        )
 
         try:
             status = check.get_status()

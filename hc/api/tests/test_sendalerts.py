@@ -97,6 +97,39 @@ class SendAlertsTestCase(BaseTestCase):
         # a flip should have not been created
         self.assertEqual(Flip.objects.count(), 0)
 
+    def test_it_does_not_overwrite_concurrent_ping(self) -> None:
+        check = Check(project=self.project, status="up")
+        check.last_ping = now() - td(days=2)
+        check.alert_after = check.last_ping + td(days=1, hours=1)
+        check.save()
+
+        original_get_status = Check.get_status
+        new_last_ping = now()
+
+        def get_status(instance: Check, *, with_started: bool = False) -> str:
+            status = original_get_status(instance, with_started=with_started)
+
+            Check.objects.filter(id=instance.id).update(
+                last_ping=new_last_ping,
+                alert_after=new_last_ping + td(days=1, hours=1),
+            )
+            return status
+
+        with patch.object(Check, "get_status", new=get_status):
+            result = Command().handle_going_down()
+
+        # It should report that it found work, but not write a stale status.
+        self.assertTrue(result)
+        self.assertEqual(Flip.objects.count(), 0)
+
+        check.refresh_from_db()
+        self.assertEqual(check.status, "up")
+        self.assertEqual(check.last_ping, new_last_ping)
+        self.assertEqual(check.alert_after, new_last_ping + td(days=1, hours=1))
+
+        # The next scan should see the new alert_after and find no work.
+        self.assertFalse(Command().handle_going_down())
+
     def test_it_sets_next_nag_date(self) -> None:
         self.profile.nag_period = td(hours=1)
         self.profile.save()
