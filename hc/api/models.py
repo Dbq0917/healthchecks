@@ -39,6 +39,8 @@ STATUSES = (("up", "Up"), ("down", "Down"), ("new", "New"), ("paused", "Paused")
 DEFAULT_TIMEOUT = td(days=1)
 DEFAULT_GRACE = td(hours=1)
 NEVER = datetime(3000, 1, 1, tzinfo=timezone.utc)
+CHANNEL_BACKOFF_BASE = td(minutes=1)
+CHANNEL_BACKOFF_MAX = td(hours=1)
 CHECK_KINDS = (("simple", "Simple"), ("cron", "Cron"), ("oncalendar", "OnCalendar"))
 # max time between start and ping where we will consider both events related:
 MAX_DURATION = td(hours=72)
@@ -1027,6 +1029,8 @@ class Channel(models.Model):
     last_notify = models.DateTimeField(null=True, blank=True)
     last_notify_duration = models.DurationField(null=True, blank=True)
     last_error = models.CharField(max_length=200, blank=True)
+    consecutive_failures = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
     checks = models.ManyToManyField(Check)
 
     def __str__(self) -> str:
@@ -1150,6 +1154,9 @@ class Channel(models.Model):
         return cls(self)
 
     def notify(self, flip: Flip, is_test: bool = False) -> str:
+        self.last_delivery_error = ""
+        self.last_delivery_permanent = False
+
         if self.transport.is_noop(flip.new_status):
             return "no-op"
 
@@ -1160,21 +1167,49 @@ class Channel(models.Model):
             pass
         else:
             n.owner = flip.owner
+            if flip.id:
+                n.flip = flip
 
         n.check_status = flip.new_status
         n.error = "Sending"
         try:
             n.save()
         except IntegrityError:
-            return "Channel or check does not exist any more"
+            error = "Channel or check does not exist any more"
+            self.last_delivery_error = error
+            self.last_delivery_permanent = True
+            return error
 
         start, error, disabled = now(), "", self.disabled
+        permanent = False
         try:
             self.transport.notify(flip, notification=n)
 
         except transports.TransportError as e:
             disabled = True if e.permanent else disabled
             error = e.message
+            permanent = e.permanent
+
+        failures = self.consecutive_failures
+        next_attempt_at = self.next_attempt_at
+        if not is_test:
+            if error:
+                failures += 1
+                if permanent:
+                    next_attempt_at = None
+                else:
+                    delay = CHANNEL_BACKOFF_BASE * (2 ** min(failures - 1, 10))
+                    next_attempt_at = now() + min(delay, CHANNEL_BACKOFF_MAX)
+            else:
+                failures = 0
+                next_attempt_at = None
+
+        self.last_delivery_error = error
+        self.last_delivery_permanent = permanent
+        self.consecutive_failures = failures
+        self.next_attempt_at = next_attempt_at
+        self.disabled = disabled
+        self.last_error = error
 
         Notification.objects.filter(id=n.id).update(error=error)
         Channel.objects.filter(id=self.id).update(
@@ -1182,6 +1217,8 @@ class Channel(models.Model):
             last_notify_duration=now() - start,
             last_error=error,
             disabled=disabled,
+            consecutive_failures=failures,
+            next_attempt_at=next_attempt_at,
         )
 
         return error
@@ -1341,6 +1378,9 @@ class Notification(models.Model):
     # owner is null for test notifications, produced by the "Test!" button
     # in the Integrations page
     owner = models.ForeignKey(Check, models.CASCADE, null=True)
+    flip = models.ForeignKey(
+        "Flip", models.CASCADE, null=True, blank=True, related_name="notifications"
+    )
     check_status = models.CharField(max_length=6)
     channel = models.ForeignKey(Channel, models.CASCADE)
     created = models.DateTimeField(default=now)
@@ -1432,6 +1472,49 @@ class Flip(models.Model):
             return self.created - prev_flip.created
 
         return None
+
+
+class FlipDelivery(models.Model):
+    """Persistent delivery queue for one channel of one Flip."""
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    STATUSES = (
+        (PENDING, "Pending"),
+        (IN_PROGRESS, "In progress"),
+        (DELIVERED, "Delivered"),
+        (FAILED, "Failed"),
+    )
+
+    flip = models.ForeignKey(Flip, models.CASCADE, related_name="deliveries")
+    channel = models.ForeignKey(Channel, models.CASCADE, related_name="flip_deliveries")
+    created = models.DateTimeField(default=now)
+    started = models.DateTimeField(null=True, blank=True)
+    processed = models.DateTimeField(null=True, blank=True)
+    delivered = models.DateTimeField(null=True, blank=True)
+    state = models.CharField(max_length=12, choices=STATUSES, default=PENDING)
+    attempts = models.PositiveIntegerField(default=0)
+    error = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        constraints = (
+            models.UniqueConstraint(
+                fields=["flip", "channel"], name="api_flipdelivery_unique"
+            ),
+        )
+        indexes = (
+            models.Index(
+                fields=["processed"],
+                name="api_flipdelivery_pending",
+                condition=models.Q(processed=None),
+            ),
+            models.Index(
+                fields=["channel", "state"],
+                name="api_flipdelivery_channel_state",
+            ),
+        )
 
 
 class TokenBucket(models.Model):

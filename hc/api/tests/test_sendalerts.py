@@ -6,12 +6,21 @@ from unittest.mock import Mock, call, patch
 from django.utils.timezone import now
 
 from hc.api.management.commands.sendalerts import Command, notify
-from hc.api.models import Channel, Check, Flip
+from hc.api.models import Channel, Check, Flip, FlipDelivery, Notification
 from hc.api.transports import TransportError
 from hc.test import BaseTestCase
 
 
 class SendAlertsTestCase(BaseTestCase):
+    def make_flip(
+        self, check: Check, old_status: str = "up", new_status: str = "down"
+    ) -> Flip:
+        flip = Flip(owner=check, created=now())
+        flip.old_status = old_status
+        flip.new_status = new_status
+        flip.save()
+        return flip
+
     def test_it_handles_grace_period(self) -> None:
         check = Check(project=self.project, status="up")
         # 1 day 30 minutes after ping the check is in grace period:
@@ -244,3 +253,147 @@ class SendAlertsTestCase(BaseTestCase):
         self.assertEqual(
             statsd.incr.mock_calls, [call("hc.notifications.webhook.fail")]
         )
+
+    def test_transient_failure_sets_backoff_not_disabled(self) -> None:
+        check = Check(project=self.project, status="down")
+        check.last_ping = now() - td(days=2)
+        check.save()
+
+        channel = Channel.objects.create(project=self.project, kind="webhook")
+        channel.checks.add(check)
+        flip = self.make_flip(check)
+        delivery = FlipDelivery.objects.create(flip=flip, channel=channel)
+
+        cmd = Command(stdout=Mock())
+        with patch("hc.api.models.Channel.transport") as Webhook:
+            Webhook.is_noop.return_value = False
+            Webhook.notify.side_effect = TransportError("Received status code 502")
+            cmd.notify_delivery(delivery.id)
+
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.state, FlipDelivery.PENDING)
+        self.assertIsNone(delivery.processed)
+        self.assertIsNone(delivery.delivered)
+        self.assertEqual(delivery.error, "Received status code 502")
+
+        channel.refresh_from_db()
+        self.assertFalse(channel.disabled)
+        self.assertEqual(channel.consecutive_failures, 1)
+        next_attempt_at = channel.next_attempt_at
+        assert next_attempt_at is not None
+        self.assertGreater(next_attempt_at, now())
+
+        notification = Notification.objects.get()
+        self.assertEqual(notification.error, "Received status code 502")
+
+    def test_backing_off_channel_is_skipped(self) -> None:
+        check = Check(project=self.project, status="down")
+        check.last_ping = now() - td(days=2)
+        check.save()
+
+        channel = Channel.objects.create(
+            project=self.project,
+            kind="webhook",
+            consecutive_failures=1,
+            next_attempt_at=now() + td(minutes=5),
+        )
+        channel.checks.add(check)
+        flip = self.make_flip(check)
+        delivery = FlipDelivery.objects.create(flip=flip, channel=channel)
+
+        cmd = Command(stdout=Mock())
+        cmd.executor = Mock()
+        self.assertFalse(cmd.process_one_flip())
+        cmd.executor.submit.assert_not_called()
+
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.state, FlipDelivery.PENDING)
+        self.assertIsNone(delivery.processed)
+        self.assertIsNone(delivery.delivered)
+        self.assertFalse(Notification.objects.exists())
+
+        self.assertFalse(channel.disabled)
+        flip.refresh_from_db()
+        self.assertIsNone(flip.processed)
+
+    def test_backoff_does_not_block_other_channels(self) -> None:
+        check = Check(project=self.project, status="down")
+        check.last_ping = now() - td(days=2)
+        check.save()
+
+        bad = Channel.objects.create(
+            project=self.project,
+            kind="webhook",
+            consecutive_failures=1,
+            next_attempt_at=now() + td(minutes=5),
+        )
+        bad.checks.add(check)
+        good = Channel.objects.create(project=self.project, kind="webhook")
+        good.checks.add(check)
+
+        flip = self.make_flip(check)
+        FlipDelivery.objects.create(flip=flip, channel=bad)
+        good_delivery = FlipDelivery.objects.create(flip=flip, channel=good)
+
+        cmd = Command(stdout=Mock())
+        cmd.executor = Mock()
+        self.assertTrue(cmd.process_one_flip())
+        self.assertEqual(cmd.executor.submit.call_args.args[1], good_delivery.id)
+
+    def test_channel_replays_skipped_deliveries_in_order_once(self) -> None:
+        check = Check(project=self.project, status="down")
+        check.last_ping = now() - td(days=2)
+        check.save()
+
+        channel = Channel.objects.create(
+            project=self.project,
+            kind="webhook",
+            consecutive_failures=2,
+            next_attempt_at=now() - td(seconds=1),
+        )
+        channel.checks.add(check)
+
+        flips = []
+        deliveries = []
+        for minutes_ago in (3, 2, 1):
+            flip = Flip(owner=check, created=now() - td(minutes=minutes_ago))
+            flip.old_status = "up"
+            flip.new_status = "down"
+            flip.save()
+            flips.append(flip)
+            deliveries.append(FlipDelivery.objects.create(flip=flip, channel=channel))
+
+        sent = []
+
+        def fake_notify(flip: Flip, channel: Channel) -> str:
+            sent.append((flip.id, channel.id))
+            return "sent"
+
+        cmd = Command(stdout=Mock())
+        with patch(
+            "hc.api.management.commands.sendalerts.notify", side_effect=fake_notify
+        ):
+            for _ in range(3):
+                delivery = cmd.next_delivery()
+                assert delivery is not None
+                cmd.notify_delivery(delivery.id)
+
+            self.assertIsNone(cmd.next_delivery())
+
+        self.assertEqual(
+            sent,
+            [(flip.id, channel.id) for flip in flips],
+        )
+
+        for flip in flips:
+            flip.refresh_from_db()
+            self.assertIsNotNone(flip.processed)
+        for delivery in deliveries:
+            delivery.refresh_from_db()
+            self.assertEqual(delivery.state, FlipDelivery.DELIVERED)
+            self.assertIsNotNone(delivery.delivered)
+
+        channel.refresh_from_db()
+        self.assertEqual(channel.consecutive_failures, 0)
+        self.assertIsNone(channel.next_attempt_at)
+        self.assertFalse(channel.disabled)
