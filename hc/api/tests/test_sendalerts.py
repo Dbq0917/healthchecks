@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from datetime import timedelta as td
 from unittest.mock import Mock, call, patch
 
 from django.utils.timezone import now
 
 from hc.api.management.commands.sendalerts import Command, notify
-from hc.api.models import Channel, Check, Flip
+from hc.api.models import Channel, Check, Flip, FlipDelivery
 from hc.api.transports import TransportError
 from hc.test import BaseTestCase
 
@@ -76,6 +77,137 @@ class SendAlertsTestCase(BaseTestCase):
 
         # It should increase a statsd counter
         statsd.incr.assert_called_once()
+
+    @patch("hc.api.management.commands.sendalerts.notify")
+    def test_it_keeps_flip_unprocessed_until_delivery_starts(
+        self, mock_notify: Mock
+    ) -> None:
+        check = Check(project=self.project, status="up")
+        check.last_ping = now()
+        check.save()
+        channel = Channel.objects.create(project=self.project, kind="webhook")
+        channel.checks.add(check)
+
+        flip = Flip(owner=check, created=check.last_ping)
+        flip.old_status = "down"
+        flip.new_status = "up"
+        flip.save()
+
+        cmd = Command(stdout=Mock())
+        cmd.executor = Mock()
+        cmd.executor.submit.return_value = Future()
+
+        with patch("hc.api.models.Channel.transport") as Webhook:
+            Webhook.is_noop.return_value = False
+            self.assertTrue(cmd.process_one_flip())
+
+        # The future never ran. The flip and its delivery must remain retryable.
+        flip.refresh_from_db()
+        self.assertIsNone(flip.processed)
+
+        delivery = FlipDelivery.objects.get(flip=flip)
+        self.assertIsNone(delivery.started)
+        self.assertIsNone(delivery.processed)
+        mock_notify.assert_not_called()
+
+        # A new sendalerts process can pick the delivery up right away.
+        mock_notify.return_value = "all is well"
+        cmd = Command(stdout=Mock())
+        cmd.notify_delivery(delivery.id)
+
+        flip.refresh_from_db()
+        self.assertIsNotNone(flip.processed)
+        delivery.refresh_from_db()
+        self.assertIsNotNone(delivery.processed)
+
+    @patch("hc.api.management.commands.sendalerts.notify")
+    def test_it_does_not_resend_completed_channel(self, mock_notify: Mock) -> None:
+        check = Check(project=self.project, status="up")
+        check.last_ping = now()
+        check.save()
+
+        c1 = Channel.objects.create(project=self.project, kind="webhook")
+        c1.checks.add(check)
+        c2 = Channel.objects.create(project=self.project, kind="webhook")
+        c2.checks.add(check)
+
+        flip = Flip(owner=check, created=check.last_ping)
+        flip.old_status = "down"
+        flip.new_status = "up"
+        flip.save()
+
+        with patch("hc.api.models.Channel.transport") as Webhook:
+            Webhook.is_noop.return_value = False
+            cmd = Command(stdout=Mock())
+            cmd.executor = Mock()
+            cmd.executor.submit.return_value = Future()
+            self.assertTrue(cmd.process_one_flip())
+
+            delivery = FlipDelivery.objects.filter(processed=None).first()
+            assert delivery
+            mock_notify.return_value = "first channel sent"
+            cmd.notify_delivery(delivery.id)
+
+            cmd = Command(stdout=Mock())
+            cmd.executor = Mock()
+            cmd.executor.submit.return_value = Future()
+            self.assertTrue(cmd.process_one_flip())
+
+            delivery = FlipDelivery.objects.filter(processed=None).first()
+            assert delivery
+            mock_notify.return_value = "second channel sent"
+            cmd.notify_delivery(delivery.id)
+
+        # Each channel was attempted exactly once.
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertFalse(FlipDelivery.objects.filter(processed=None).exists())
+
+        flip.refresh_from_db()
+        self.assertIsNotNone(flip.processed)
+
+        cmd = Command(stdout=Mock())
+        self.assertFalse(cmd.process_one_flip())
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("hc.api.management.commands.sendalerts.notify")
+    def test_stuck_delivery_does_not_block_others(self, mock_notify: Mock) -> None:
+        check = Check(project=self.project, status="up")
+        check.last_ping = now()
+        check.save()
+        channel = Channel.objects.create(project=self.project, kind="webhook")
+        channel.checks.add(check)
+
+        flip1 = Flip(owner=check, created=check.last_ping)
+        flip1.old_status = "down"
+        flip1.new_status = "up"
+        flip1.save()
+
+        flip2 = Flip(owner=check, created=check.last_ping)
+        flip2.old_status = "down"
+        flip2.new_status = "up"
+        flip2.save()
+
+        with patch("hc.api.models.Channel.transport") as Webhook:
+            Webhook.is_noop.return_value = False
+            cmd = Command(stdout=Mock())
+            cmd.executor = Mock()
+            cmd.executor.submit.return_value = Future()
+            self.assertTrue(cmd.process_one_flip())
+
+            # Simulate a worker that claimed the first delivery and got stuck.
+            first = FlipDelivery.objects.get(flip=flip1)
+            first.started = now()
+            first.save()
+
+            cmd = Command(stdout=Mock())
+            cmd.executor = Mock()
+            cmd.executor.submit.return_value = Future()
+            self.assertTrue(cmd.process_one_flip())
+
+            scheduled_id = cmd.executor.submit.call_args.args[1]
+            self.assertEqual(scheduled_id, FlipDelivery.objects.get(flip=flip2).id)
+
+        mock_notify.assert_not_called()
 
     @patch("hc.api.management.commands.sendalerts.notify")
     def test_it_updates_alert_after(self, mock_notify: Mock) -> None:

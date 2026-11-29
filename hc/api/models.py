@@ -1160,6 +1160,8 @@ class Channel(models.Model):
             pass
         else:
             n.owner = flip.owner
+            if flip.id:
+                n.flip = flip
 
         n.check_status = flip.new_status
         n.error = "Sending"
@@ -1341,6 +1343,9 @@ class Notification(models.Model):
     # owner is null for test notifications, produced by the "Test!" button
     # in the Integrations page
     owner = models.ForeignKey(Check, models.CASCADE, null=True)
+    flip = models.ForeignKey(
+        "Flip", models.CASCADE, null=True, blank=True, related_name="notifications"
+    )
     check_status = models.CharField(max_length=6)
     channel = models.ForeignKey(Channel, models.CASCADE)
     created = models.DateTimeField(default=now)
@@ -1432,6 +1437,43 @@ class Flip(models.Model):
             return self.created - prev_flip.created
 
         return None
+
+
+class FlipDelivery(models.Model):
+    """Delivery state for one channel of one Flip.
+
+    A Flip is considered processed only when all of its deliveries are
+    processed. Deliveries are created lazily by the sendalerts command, so
+    flips created before this table existed are picked up as well.
+
+    started is a lease. If a sendalerts process dies while a channel is being
+    notified, another process can take over the delivery once the lease
+    expires. processed means the delivery attempt is finished (successfully or
+    with an error), and it must not be attempted again.
+    """
+
+    flip = models.ForeignKey(Flip, models.CASCADE, related_name="deliveries")
+    channel = models.ForeignKey(
+        Channel, models.CASCADE, related_name="flip_deliveries"
+    )
+    created = models.DateTimeField(default=now)
+    started = models.DateTimeField(null=True, blank=True)
+    processed = models.DateTimeField(null=True, blank=True)
+    error = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        constraints = (
+            models.UniqueConstraint(
+                fields=["flip", "channel"], name="api_flipdelivery_unique"
+            ),
+        )
+        indexes = (
+            models.Index(
+                fields=["processed"],
+                name="api_flipdelivery_pending",
+                condition=models.Q(processed=None),
+            ),
+        )
 
 
 class TokenBucket(models.Model):

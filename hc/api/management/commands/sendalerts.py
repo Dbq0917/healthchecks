@@ -13,15 +13,18 @@ from typing import Any
 from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, connection
+from django.db.models import Exists, OuterRef, Q
 from django.utils.timezone import now
 
-from hc.api.models import Check, Flip
+from hc.api.models import Channel, Check, Flip, FlipDelivery
 from hc.lib.statsd import statsd
 
 logger = logging.getLogger("hc")
 
+DELIVERY_TIMEOUT = td(minutes=5)
 
-def notify(flip: Flip) -> str | None:
+
+def notify(flip: Flip, channel: Channel | None = None) -> str | None:
     # This is run via ThreadPoolExecutor. The thread may already have an open
     # db connection. If notify has not run recently then the db connection may have
     # timed out. We call close_old_connections() to make sure we have a working db
@@ -32,7 +35,7 @@ def notify(flip: Flip) -> str | None:
     # Set or clear dates for followup nags
     check = flip.owner
     check.project.update_next_nag_dates()
-    channels = flip.select_channels()
+    channels = [channel] if channel is not None else flip.select_channels()
     if not channels:
         return None
 
@@ -62,6 +65,7 @@ class Command(BaseCommand):
         super().__init__(*args, **kwargs)
         self.executor = ThreadPoolExecutor(max_workers=10)
         self.seats = BoundedSemaphore(10)
+        self.inflight: set[int] = set()
         self.shutdown = False
 
     def add_arguments(self, parser: ArgumentParser) -> None:
@@ -78,18 +82,85 @@ class Command(BaseCommand):
             help="Use DB connection pool (PostgreSQL-only)",
         )
 
-    def on_notify_done(self, future: Future[str | None]) -> None:
+    def on_notify_done(self, future: Future[str | None], delivery_id: int) -> None:
         self.seats.release()
+        self.inflight.discard(delivery_id)
 
         try:
             if logs := future.result():
                 self.stdout.write(logs)
-        except Exception as exc:
+        except BaseException as exc:
             logger.error("Exception in notify", exc_info=exc)
+
+    def ensure_deliveries(self, flip: Flip) -> bool:
+        """Create missing delivery records for flip's channels.
+
+        Return True if this is the first time we see this flip.
+        """
+
+        is_new = not FlipDelivery.objects.filter(flip=flip).exists()
+        channels = flip.select_channels()
+        if channels:
+            deliveries = [FlipDelivery(flip=flip, channel=ch) for ch in channels]
+            FlipDelivery.objects.bulk_create(deliveries, ignore_conflicts=True)
+        return is_new
+
+    def next_delivery(self) -> FlipDelivery | None:
+        """Return a delivery that is ready to be sent."""
+
+        stale_before = now() - DELIVERY_TIMEOUT
+        q = FlipDelivery.objects.filter(processed=None)
+        q = q.filter(Q(started=None) | Q(started__lt=stale_before))
+        if self.inflight:
+            q = q.exclude(id__in=self.inflight)
+        q = q.select_related("flip", "channel").order_by("flip__created", "id")
+        return q.first()
+
+    def finalize_flip(self, flip_id: int) -> None:
+        """Mark flip as processed if none of its deliveries are pending."""
+
+        if FlipDelivery.objects.filter(flip_id=flip_id, processed=None).exists():
+            return
+
+        Flip.objects.filter(id=flip_id, processed=None).update(processed=now())
+
+    def notify_delivery(self, delivery_id: int) -> str | None:
+        """Claim one delivery and notify its channel."""
+
+        if not connection.in_atomic_block:
+            close_old_connections()
+
+        stale_before = now() - DELIVERY_TIMEOUT
+        q = FlipDelivery.objects.filter(id=delivery_id, processed=None)
+        q = q.filter(Q(started=None) | Q(started__lt=stale_before))
+        num_updated = q.update(started=now())
+        if num_updated != 1:
+            # Another sendalerts process has claimed this delivery.
+            return None
+
+        delivery = (
+            FlipDelivery.objects.select_related("flip", "channel")
+            .filter(id=delivery_id)
+            .first()
+        )
+        if delivery is None:
+            return None
+
+        try:
+            logs = notify(delivery.flip, delivery.channel)
+        except BaseException:
+            # Let another worker retry this delivery right away.
+            FlipDelivery.objects.filter(id=delivery_id, processed=None).update(
+                started=None
+            )
             raise
 
+        FlipDelivery.objects.filter(id=delivery_id).update(processed=now())
+        self.finalize_flip(delivery.flip_id)
+        return logs
+
     def process_one_flip(self) -> bool:
-        """Find unprocessed flip, send notifications.
+        """Find one unsent channel delivery, send it.
 
         Return True if the main loop should continue right away.
 
@@ -102,22 +173,43 @@ class Command(BaseCommand):
         if not self.seats.acquire(timeout=1):
             return False  # Workers busy, main thread should wait a bit
 
-        flip = Flip.objects.filter(processed=None).first()
+        delivery = self.next_delivery()
+        flip = None
+        if delivery is None:
+            # Skip flips with a delivery that is currently being attempted.
+            # Otherwise one stuck channel would hide all other work behind it.
+            pending = FlipDelivery.objects.filter(
+                flip_id=OuterRef("pk"), processed=None
+            )
+            q = Flip.objects.filter(processed=None)
+            q = q.annotate(has_pending=Exists(pending)).filter(has_pending=False)
+            flip = q.order_by("created", "id").first()
+            if flip is not None:
+                if self.ensure_deliveries(flip):
+                    statsd.incr("hc.sendalerts.processFlip")
+                delivery = self.next_delivery()
+
+        if delivery is not None:
+            self.inflight.add(delivery.id)
+            f = self.executor.submit(self.notify_delivery, delivery.id)
+            f.add_done_callback(
+                lambda future: self.on_notify_done(future, delivery.id)
+            )
+            return True
+
         if flip is None:
             self.seats.release()
             return False  # No work found, main thread should wait a bit
 
-        # Mark the flip as processed:
-        q = Flip.objects.filter(id=flip.id, processed=None)
-        num_updated = q.update(processed=now())
-        if num_updated != 1:
-            self.seats.release()
-            # Nothing got updated: another sendalerts process got there first.
-            return True
-
-        statsd.incr("hc.sendalerts.processFlip")
-        f = self.executor.submit(notify, flip)
-        f.add_done_callback(self.on_notify_done)
+        # This flip has no deliveries: either it has no channels, or all of
+        # its deliveries are already complete. Run notify() only in the first
+        # case, so completed channels are never sent again.
+        has_deliveries = FlipDelivery.objects.filter(flip=flip).exists()
+        if not has_deliveries:
+            if logs := notify(flip):
+                self.stdout.write(logs)
+        self.finalize_flip(flip.id)
+        self.seats.release()
         return True
 
     def handle_going_down(self) -> bool:
