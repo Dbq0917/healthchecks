@@ -219,6 +219,53 @@ class ProfileModelTestCase(BaseTestCase):
         # Let's also verify the summary line
         self.assertEmailContains("Last week (January 6 to January 12)")
 
+    def test_weekly_report_splits_downtime_at_week_boundary(self) -> None:
+        self.flip.delete()
+        self.check.status = "up"
+        self.check.last_ping = datetime(2020, 1, 20, 11, tzinfo=timezone.utc)
+        self.check.save()
+
+        with time_machine.travel("2020-01-20 12:00:00+00:00", tick=False):
+            # Going down on Wednesday, Jan 8, and recovering on Friday, Jan 17.
+            Flip.objects.create(
+                owner=self.check,
+                created=datetime(2020, 1, 8, 12, tzinfo=timezone.utc),
+                old_status="up",
+                new_status="down",
+            )
+            Flip.objects.create(
+                owner=self.check,
+                created=datetime(2020, 1, 17, 15, tzinfo=timezone.utc),
+                old_status="down",
+                new_status="up",
+            )
+
+            self.profile.reports = "weekly"
+            self.profile.save()
+            self.profile.send_report()
+
+        email = mail.outbox[0]
+        self.assertEqual(email.subject, "Weekly Report")
+
+        # Both weeks appear in the report. The second week is not "All good":
+        self.assertEmailContains("Jan 6 - Jan 12")
+        self.assertEmailContains("Jan 13 - Jan 19")
+        self.assertEmailContains("4 days 12 h total")
+        self.assertEmailContains("4 days 15 h total")
+        self.assertEmailNotContains("All good!")
+
+        # The current week is still excluded:
+        self.assertEmailNotContains("Jan 20 - Jan 26")
+
+        # The event is counted once, in the week where it started.
+        self.assertEmailContainsText(
+            "Last week (January 13 to January 19), 1 check had 1 downtime event."
+        )
+        self.assertEmailContainsHtml(
+            "Last week (January 13 to January 19), <strong>1 check</strong> "
+            "had <strong>1 downtime event</strong>."
+        )
+
     def test_send_report_noops_if_no_pings(self) -> None:
         self.check.delete()
 

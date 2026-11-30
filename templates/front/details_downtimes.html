@@ -7,9 +7,9 @@
         <td>
             {% if d.no_data %}
                 –
-            {% elif d.count %}
-                {{ d.count }} downtime{{ d.count|pluralize }}, {{ d.duration|hc_approx_duration }} total
-                <span class="uptime">{{ d.monthly_uptime|pct }}% uptime</span>
+            {% elif d.count or d.duration %}
+                {% if d.count %}{{ d.count }} downtime{{ d.count|pluralize }}, {% endif %}{{ d.duration|hc_approx_duration }} total
+                <span class="uptime">{{ d.uptime|pct }}% uptime</span>
             {% else %}
                 All good!
             {% endif %}

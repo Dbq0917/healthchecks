@@ -31,9 +31,9 @@ Project "{{ group.grouper|safe }}"
             {% cell %}{{ check.get_status|uppercase_if_down }}{% endcell %}
             {% cell %}{{ check.name_then_code|safe }}{% endcell %}
             {% for d in check.past_downtimes %}
-                {% if d.count %}
-                    {% cell %}{{ d.count }} downtime{{ d.count|pluralize }},
-{{ d.duration|hc_approx_duration }} total{% endcell%}
+                {% if d.count or d.duration %}
+                    {% cell %}{% if d.count %}{{ d.count }} downtime{{ d.count|pluralize }},
+{% endif %}{{ d.duration|hc_approx_duration }} total{% endcell%}
                 {% else %}
                     {% if d.no_data %}
                         {% cell %}{% comment %} The check didn't exist yet {% endcomment %}{% endcell %}

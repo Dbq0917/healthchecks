@@ -31,7 +31,12 @@ from pydantic import BaseModel, Field
 from hc.accounts.models import Project
 from hc.api import transports
 from hc.lib import emails
-from hc.lib.date import month_boundaries, seconds_in_month
+from hc.lib.date import (
+    month_boundaries,
+    seconds_in_day,
+    seconds_in_month,
+    seconds_in_week,
+)
 from hc.lib.s3 import GetObjectError, get_object, put_object, remove_objects
 from hc.lib.urls import absolute_reverse
 
@@ -153,40 +158,99 @@ class CheckDict(TypedDict):
 @dataclass
 class DowntimeRecord:
     boundary: datetime  # The start of this time interval (timezone-aware)
-    tz: str  # For calculating total seconds in a month
+    tz: str  # For calculating the actual length of this time interval
     no_data: bool  # True if the check did not yet exist in this time interval
     duration: td  # Total downtime in this time interval
     count: int  # The number of downtime events in this time interval
+    max_seconds: float | None = None  # The actual length of this time interval
 
-    def monthly_uptime(self) -> float:
-        # NB: this method assumes monthly boundaries.
-        # It will yield incorrect results for weekly boundaries
-        max_seconds = seconds_in_month(self.boundary.date(), self.tz)
+    def uptime(self) -> float:
+        max_seconds = self.max_seconds
+        if max_seconds is None:
+            max_seconds = seconds_in_month(self.boundary.date(), self.tz)
         up_seconds = max_seconds - self.duration.total_seconds()
         return up_seconds / max_seconds
 
+    def monthly_uptime(self) -> float:
+        # Kept for backwards compatibility. New code should use uptime().
+        return self.uptime()
+
 
 class DowntimeRecorder:
-    def __init__(self, boundaries: list[datetime], tz: str, created: datetime) -> None:
+    def __init__(
+        self,
+        boundaries: list[datetime],
+        tz: str,
+        created: datetime,
+        period: str | None = None,
+    ) -> None:
         """
         `boundaries` is a list of timezone-aware datetimes of the starts of time
-        intervals (months or weeks), and should be pre-sorted in descending order.
+        intervals (days, weeks or months), and should be pre-sorted in descending
+        order.
+
+        `period` can be "daily", "weekly" or "monthly". If it is not specified,
+        it is inferred from `boundaries`.
         """
+        self.period = period or self._infer_period(boundaries, tz)
         self.records = []
         prev_boundary = None
         for b in boundaries:
             # If the check was created *after* the start of the previous time
             # interval then the check did not yet exist during this time interval:
             no_data = prev_boundary is not None and created > prev_boundary
-            self.records.append(DowntimeRecord(b, tz, no_data, td(), 0))
+            max_seconds = self._seconds_in_period(b, tz)
+            self.records.append(DowntimeRecord(b, tz, no_data, td(), 0, max_seconds))
             prev_boundary = b
 
-    def add(self, when: datetime, duration: td) -> None:
+    @staticmethod
+    def _infer_period(boundaries: list[datetime], tz: str) -> str:
+        if not boundaries:
+            return "monthly"
+
+        tzinfo = ZoneInfo(tz)
+        first = boundaries[0].astimezone(tzinfo)
+
+        if len(boundaries) > 1:
+            second = boundaries[1].astimezone(tzinfo)
+            days = (first.date() - second.date()).days
+            if days == 1:
+                return "daily"
+            if days == 7:
+                return "weekly"
+
+        if first.day == 1:
+            return "monthly"
+        if first.weekday() == 0:
+            return "weekly"
+        return "daily"
+
+    def _seconds_in_period(self, boundary: datetime, tz: str) -> float:
+        d = boundary.astimezone(ZoneInfo(tz)).date()
+        if self.period == "daily":
+            return seconds_in_day(d, tz)
+        if self.period == "weekly":
+            return seconds_in_week(d, tz)
+        assert self.period == "monthly"
+        return seconds_in_month(d, tz)
+
+    def add(self, when: datetime, duration: td, count: bool = True) -> None:
+        """Add a downtime segment, splitting it at interval boundaries."""
+        segment_start = when.astimezone(timezone.utc)
+        segment_end = segment_start + duration
+
         for record in self.records:
-            if when >= record.boundary:
-                record.duration += duration
+            record_start = record.boundary.astimezone(timezone.utc)
+            assert record.max_seconds is not None
+            record_end = record_start + td(seconds=record.max_seconds)
+
+            overlap_start = max(segment_start, record_start)
+            overlap_end = min(segment_end, record_end)
+            if overlap_end > overlap_start:
+                record.duration += overlap_end - overlap_start
+
+            if count and record_start <= segment_start < record_end:
                 record.count += 1
-                return
 
 
 class Check(models.Model):
@@ -610,18 +674,18 @@ class Check(models.Model):
         return self.ping_set.filter(n__gt=threshold)
 
     def downtimes_by_boundary(
-        self, boundaries: list[datetime], tz: str
+        self, boundaries: list[datetime], tz: str, period: str | None = None
     ) -> list[DowntimeRecord]:
         """Calculate downtime counts and durations for the given time intervals.
 
         Returns a list of DowntimeRecord instances in descending datetime order.
 
         `boundaries` are timezone-aware datetimes of the first days of time intervals
-        (months or weeks), and should be pre-sorted in descending order.
+        (days, weeks or months), and should be pre-sorted in descending order.
 
         """
 
-        summary = DowntimeRecorder(boundaries, tz, self.created)
+        summary = DowntimeRecorder(boundaries, tz, self.created, period)
 
         # A list of flips and time interval boundaries
         events = [(b, "---") for b in boundaries]
@@ -632,16 +696,31 @@ class Check(models.Model):
         # Iterate through flips and boundaries,
         # and for each "down" event increase the counters in `totals`.
         dt, status = now(), self.status
+        # For an ongoing downtime, we don't know its start. Preserve the
+        # historical behavior of counting it in every interval it overlaps.
+        ongoing = status == "down"
+        oldest_boundary = boundaries[-1]
         for prev_dt, prev_status in sorted(events, reverse=True):
             if status == "down":
                 # Before subtracting datetimes convert them to UTC.
                 # Otherwise we will get incorrect results around DST transitions:
                 delta = dt.astimezone(timezone.utc) - prev_dt.astimezone(timezone.utc)
-                summary.add(prev_dt, delta)
+                # A downtime that crosses an interval boundary is one event.
+                # Count it in the interval where it starts, not in every
+                # interval it happens to overlap. If its start is older than
+                # the oldest reported interval, count it in that interval:
+                count = (
+                    ongoing
+                    or prev_status != "---"
+                    or prev_dt == oldest_boundary
+                )
+                summary.add(prev_dt, delta, count)
 
             dt = prev_dt
             if prev_status != "---":
                 status = prev_status
+                if status != "down":
+                    ongoing = False
 
         return summary.records
 

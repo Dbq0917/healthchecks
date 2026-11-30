@@ -12,7 +12,9 @@ from hc.lib.date import (
     format_duration_for_sentence,
     format_hms,
     month_boundaries,
+    seconds_in_day,
     seconds_in_month,
+    seconds_in_week,
     week_boundaries,
 )
 
@@ -141,3 +143,31 @@ class SecondsInMonthTestCase(TestCase):
     def test_it_handles_dst_skipped_hour(self) -> None:
         result = seconds_in_month(date(2024, 3, 1), "Europe/Riga")
         self.assertEqual(result, 31 * 24 * 60 * 60 - 60 * 60)
+
+
+class SecondsInWeekTestCase(TestCase):
+    def test_utc_works(self) -> None:
+        result = seconds_in_week(date(2023, 10, 23), "UTC")
+        self.assertEqual(result, 7 * 24 * 60 * 60)
+
+    def test_it_handles_dst_extra_hour(self) -> None:
+        result = seconds_in_week(date(2023, 10, 23), "Europe/Riga")
+        self.assertEqual(result, 7 * 24 * 60 * 60 + 60 * 60)
+
+    def test_it_handles_dst_skipped_hour(self) -> None:
+        result = seconds_in_week(date(2024, 3, 25), "Europe/Riga")
+        self.assertEqual(result, 7 * 24 * 60 * 60 - 60 * 60)
+
+
+class SecondsInDayTestCase(TestCase):
+    def test_utc_works(self) -> None:
+        result = seconds_in_day(date(2023, 10, 29), "UTC")
+        self.assertEqual(result, 24 * 60 * 60)
+
+    def test_it_handles_dst_extra_hour(self) -> None:
+        result = seconds_in_day(date(2023, 10, 29), "Europe/Riga")
+        self.assertEqual(result, 25 * 60 * 60)
+
+    def test_it_handles_dst_skipped_hour(self) -> None:
+        result = seconds_in_day(date(2024, 3, 31), "Europe/Riga")
+        self.assertEqual(result, 23 * 60 * 60)

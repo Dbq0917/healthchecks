@@ -9,6 +9,7 @@ from django.test.utils import override_settings
 from django.utils.timezone import now
 
 from hc.api.models import Channel, Check, Flip, Notification, Ping
+from hc.lib.date import week_boundaries
 from hc.test import BaseTestCase
 
 CURRENT_TIME = datetime(2020, 1, 15, tzinfo=timezone.utc)
@@ -350,6 +351,66 @@ class CheckModelTestCase(BaseTestCase):
 
         # Nov. 2019
         self.assertTrue(nov.no_data)
+
+    @time_machine.travel("2020-01-20 12:00:00+00:00", tick=False)
+    def test_downtimes_splits_weekly_downtime_at_boundary(self) -> None:
+        check = Check.objects.create(
+            project=self.project,
+            status="up",
+            created=datetime(2019, 1, 1, tzinfo=timezone.utc),
+        )
+
+        # The check goes down on Wednesday and recovers the following Friday.
+        Flip.objects.create(
+            owner=check,
+            created=datetime(2020, 1, 8, 12, tzinfo=timezone.utc),
+            old_status="up",
+            new_status="down",
+        )
+        Flip.objects.create(
+            owner=check,
+            created=datetime(2020, 1, 17, 15, tzinfo=timezone.utc),
+            old_status="down",
+            new_status="up",
+        )
+
+        boundaries = week_boundaries(3, "UTC")
+        current, prev, prev2 = check.downtimes_by_boundary(
+            boundaries, "UTC", "weekly"
+        )
+
+        # The current week is not part of the report.
+        self.assertEqual(current.duration, td())
+        self.assertEqual(current.count, 0)
+
+        # Only the portion of the downtime inside each week is counted:
+        self.assertEqual(prev.duration, td(days=4, hours=15))
+        self.assertEqual(prev.count, 0)
+        self.assertEqual(prev2.duration, td(days=4, hours=12))
+        self.assertEqual(prev2.count, 1)
+
+        # The downtime is one event, even though it crosses a week boundary.
+        self.assertEqual(prev.count + prev2.count, 1)
+        self.assertEqual(prev.duration + prev2.duration, td(days=9, hours=3))
+
+        # Each week uses its own length, not the length of a month.
+        self.assertEqual(prev.max_seconds, 7 * 24 * 60 * 60)
+        self.assertEqual(prev.uptime(), (7 * 24 - 4 * 24 - 15) / (7 * 24))
+        self.assertEqual(prev2.uptime(), (7 * 24 - 4 * 24 - 12) / (7 * 24))
+
+    @time_machine.travel("2023-10-30 12:00:00+00:00", tick=False)
+    def test_downtimes_weekly_uptime_handles_dst(self) -> None:
+        check = Check.objects.create(
+            project=self.project,
+            status="up",
+            created=datetime(2023, 1, 1, tzinfo=timezone.utc),
+        )
+
+        boundaries = week_boundaries(3, "Europe/Riga")
+        records = check.downtimes_by_boundary(boundaries, "Europe/Riga", "weekly")
+
+        # The week of Oct 23 to Oct 30 has 169 hours (DST ends on Oct 29).
+        self.assertEqual(records[1].max_seconds, 7 * 24 * 60 * 60 + 60 * 60)
 
     @override_settings(S3_BUCKET=None)
     def test_it_prunes(self) -> None:

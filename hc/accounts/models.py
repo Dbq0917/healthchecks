@@ -259,14 +259,20 @@ class Profile(models.Model):
             ctx["summary_nchecks"] = 0
             ctx["summary_ntimes"] = 0
             for check in checks:
-                downtimes = check.downtimes_by_boundary(boundaries, self.tz)
+                downtimes = check.downtimes_by_boundary(
+                    boundaries, self.tz, self.reports
+                )
                 # downtimes_by_boundary returns records in descending order,
                 # but the template will need them in ascending order:
                 downtimes.reverse()
                 check.past_downtimes = downtimes[:-1]
-                if count := check.past_downtimes[-1].count:
+                last = check.past_downtimes[-1]
+                if last.count or last.duration:
                     ctx["summary_nchecks"] += 1
-                    ctx["summary_ntimes"] += count
+                    # A downtime can start before this interval but continue
+                    # into it. In that case it has no count here, but it is
+                    # still a downtime event affecting this interval.
+                    ctx["summary_ntimes"] += last.count or 1
 
             # boundaries are in descending order, but the template
             # will need them in ascending order:

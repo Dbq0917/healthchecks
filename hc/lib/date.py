@@ -146,9 +146,9 @@ def day_boundaries(days: int, tzstr: str) -> list[datetime]:
 
 
 def seconds_in_month(d: date, tzstr: str) -> float:
+    """Return the actual number of seconds in the month containing `d`."""
     tz = ZoneInfo(tzstr)
     start = datetime(d.year, d.month, 1, tzinfo=tz)
-    start_utc = start.astimezone(timezone.utc)
 
     y, m = d.year, d.month
     m += 1
@@ -157,5 +157,29 @@ def seconds_in_month(d: date, tzstr: str) -> float:
         m = 1
 
     end = datetime(y, m, 1, tzinfo=tz)
-    end_utc = end.astimezone(timezone.utc)
-    return (end_utc - start_utc).total_seconds()
+    return _seconds_between(start, end)
+
+
+def seconds_in_week(d: date, tzstr: str) -> float:
+    """Return the actual number of seconds in the week starting on `d`."""
+    tz = ZoneInfo(tzstr)
+    start = datetime(d.year, d.month, d.day, tzinfo=tz)
+    end_date = d + timedelta(days=7)
+    end = datetime(end_date.year, end_date.month, end_date.day, tzinfo=tz)
+    return _seconds_between(start, end)
+
+
+def seconds_in_day(d: date, tzstr: str) -> float:
+    """Return the actual number of seconds in the day starting on `d`."""
+    tz = ZoneInfo(tzstr)
+    start = datetime(d.year, d.month, d.day, tzinfo=tz)
+    end_date = d + timedelta(days=1)
+    end = datetime(end_date.year, end_date.month, end_date.day, tzinfo=tz)
+    return _seconds_between(start, end)
+
+
+def _seconds_between(start: datetime, end: datetime) -> float:
+    # Convert to UTC before subtracting. Otherwise we get incorrect results
+    # around DST transitions.
+    delta = end.astimezone(timezone.utc) - start.astimezone(timezone.utc)
+    return delta.total_seconds()

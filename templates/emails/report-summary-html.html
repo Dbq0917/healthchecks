@@ -67,10 +67,12 @@
             {% endif %}
         </td>
         {% for d in check.past_downtimes %}
-        {% if d.count %}
+        {% if d.count or d.duration %}
             <td style="border-top: 1px solid #EDEFF2; padding: 16px 8px; font-family: Helvetica, Arial, sans-serif;">
+                {% if d.count %}
                 {{ d.count }}&nbsp;downtime{{ d.count|pluralize }},
                 <br />
+                {% endif %}
                 {{ d.duration|hc_approx_duration }} total
             </td>
         {% else %}
